@@ -1,0 +1,21 @@
+
+# API keys
+.env
+
+# Virtual environment
+venv/
+
+# Python cache
+__pycache__/
+*.pyc
+
+# Private documents and databases
+data/*
+!data/sample.txt
+
+# Streamlit secrets
+.streamlit/secrets.toml
+
+# IDE configuration
+.vscode/
+.idea/
