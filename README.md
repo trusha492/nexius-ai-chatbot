@@ -356,7 +356,8 @@ This project demonstrates practical knowledge of:
 
 **Trusha**
 
-GitHub: https://github.com/trusha492
+![Output](<Screenshot 2026-12-25 131505.png>)
+![Output2](<Screenshot 2026-12-25 131505-1.png>)
 
 ## ⭐ Support
 
