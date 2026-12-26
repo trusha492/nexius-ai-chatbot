@@ -8,8 +8,7 @@ textColor = "#ECF2F5"
 font = "sans serif"
 
 [server]
-maxUploadSize = 10
-address = "localhost"
+maxUploadSize = 2
 
 [browser]
 gatherUsageStats = false
