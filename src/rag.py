@@ -1,214 +1,258 @@
-
-import uuid
+from io import BytesIO
 from pathlib import Path
-from functools import lru_cache
+from threading import Lock
 
+import numpy as np
+import streamlit as st
+
+from fastembed import TextEmbedding
 from pypdf import PdfReader
-from langchain_core.documents import Document
-from langchain_core.messages import SystemMessage, HumanMessage
 from langchain_text_splitters import RecursiveCharacterTextSplitter
-from langchain_huggingface import HuggingFaceEmbeddings
-from langchain_chroma import Chroma
 
-from src.storage import DATA_DIR, save_snapshot, get_workspace
-from src.llm import build_history, extract_text
+from langchain_core.messages import (
+    SystemMessage,
+    HumanMessage
+)
 
+from src.llm import (
+    build_history,
+    extract_text,
+    invoke_model
+)
 
-MAX_FILE_SIZE = 10 * 1024 * 1024
+MAX_FILES = 3
+MAX_FILE_SIZE = 2 * 1024 * 1024
+MAX_TEXT = 50000
+MAX_CHUNKS = 120
 
-ALLOWED_TYPES = {
-    ".pdf", ".txt", ".csv", ".json", ".md"
-}
+@st.cache_resource
+def get_embedding_model():
 
-
-@lru_cache(maxsize=1)
-def get_embeddings():
-
-    return HuggingFaceEmbeddings(
-        model_name="sentence-transformers/all-MiniLM-L6-v2",
-        model_kwargs={"device": "cpu"},
-        encode_kwargs={"normalize_embeddings": True}
+    model = TextEmbedding(
+        model_name="BAAI/bge-small-en-v1.5",
+        threads=1
     )
 
+    return model, Lock()
 
-def load_document(file_path):
+def normalize(vectors):
 
-    documents = []
+    vectors = np.asarray(
+        vectors,
+        dtype=np.float32
+    )
 
-    path = Path(file_path)
+    norms = np.linalg.norm(
+        vectors,
+        axis=1,
+        keepdims=True
+    )
 
-    if path.suffix.lower() == ".pdf":
+    return vectors / np.maximum(norms, 1e-12)
 
-        reader = PdfReader(path)
+def read_document(uploaded_file):
 
-        for page_number, page in enumerate(reader.pages, start=1):
+    filename = Path(uploaded_file.name).name
+
+    content = uploaded_file.getvalue()
+
+    if not content or len(content) > MAX_FILE_SIZE:
+        raise ValueError("Empty file or file exceeds 2 MB.")
+
+    extension = Path(filename).suffix.lower()
+
+    pages = []
+
+    if extension == ".pdf":
+
+        reader = PdfReader(BytesIO(content))
+
+        if reader.is_encrypted:
+            raise ValueError("Encrypted PDFs are unsupported.")
+
+        if len(reader.pages) > 20:
+            raise ValueError("PDF files are limited to 20 pages.")
+
+        for index, page in enumerate(
+            reader.pages, start=1
+        ):
 
             text = page.extract_text() or ""
 
             if text.strip():
 
-                documents.append(
-                    Document(
-                        page_content=text,
-                        metadata={
-                            "source": path.name,
-                            "page": page_number
-                        }
-                    )
-                )
+                pages.append({
+                    "source": filename,
+                    "page": index,
+                    "content": text
+                })
+
+            if sum(len(p["content"]) for p in pages) > MAX_TEXT:
+                raise ValueError("Document text is too long.")
+
+    elif extension in {
+        ".txt", ".csv", ".json", ".md"
+    }:
+
+        pages.append({
+            "source": filename,
+            "page": None,
+            "content": content.decode(
+                "utf-8-sig",
+                errors="replace"
+            )
+        })
 
     else:
+        raise ValueError("Unsupported file format.")
 
-        text = path.read_text(
-            encoding="utf-8-sig",
-            errors="replace"
-        )
+    if not any(p["content"].strip() for p in pages):
+        raise ValueError("No readable text found.")
 
-        if text.strip():
+    return filename, pages
 
-            documents.append(
-                Document(
-                    page_content=text,
-                    metadata={"source": path.name}
-                )
-            )
+def process_documents(uploaded_files):
 
-    if not documents:
-        raise ValueError(f"No readable text in {path.name}")
+    if not uploaded_files:
+        raise ValueError("Select at least one document.")
 
-    return documents
-
-
-def process_documents(chat_id, uploaded_files):
-
-    snapshot = uuid.uuid4().hex
-
-    base_path = (
-        DATA_DIR / "workspaces"
-        / chat_id / snapshot
-    )
-
-    files_path = base_path / "files"
-
-    files_path.mkdir(parents=True, exist_ok=True)
-
-    all_documents = []
-    filenames = []
-
-    for uploaded_file in uploaded_files:
-
-        filename = Path(uploaded_file.name).name
-
-        content = uploaded_file.getvalue()
-
-        if Path(filename).suffix.lower() not in ALLOWED_TYPES:
-            raise ValueError("Unsupported file type.")
-
-        if filename in filenames:
-            raise ValueError(f"Duplicate filename: {filename}")
-
-        if not content or len(content) > MAX_FILE_SIZE:
-            raise ValueError(f"Empty or oversized file: {filename}")
-
-        file_path = files_path / filename
-
-        file_path.write_bytes(content)
-
-        all_documents.extend(
-            load_document(file_path)
-        )
-
-        filenames.append(filename)
-
-        if sum(len(d.page_content) for d in all_documents) > 2000000:
-            raise ValueError("Document text limit exceeded.")
-
-    if not all_documents:
-        raise ValueError("No readable documents uploaded.")
+    if len(uploaded_files) > MAX_FILES:
+        raise ValueError("Upload a maximum of three files.")
 
     splitter = RecursiveCharacterTextSplitter(
         chunk_size=800,
         chunk_overlap=120
     )
 
-    chunks = splitter.split_documents(all_documents)
+    files = {}
+    chunks = []
+    total_chars = 0
 
-    Chroma.from_documents(
-        documents=chunks,
-        embedding=get_embeddings(),
-        persist_directory=str(base_path / "chroma"),
-        collection_name="documents"
-    )
+    for uploaded_file in uploaded_files:
 
-    save_snapshot(chat_id, snapshot, filenames)
+        filename, pages = read_document(uploaded_file)
 
-    return len(chunks)
+        if filename in files:
+            raise ValueError("Duplicate filenames.")
 
+        full_text = "\n\n".join(
+            page["content"]
+            for page in pages
+        )
 
-def retrieve_context(llm, chat, history, question):
+        total_chars += len(full_text)
 
-    if not chat["snapshot"]:
-        raise ValueError("Please process documents first.")
+        if total_chars > MAX_TEXT:
+            raise ValueError(
+                "Combined document limit is 50,000 characters."
+            )
+
+        files[filename] = full_text
+
+        for page in pages:
+
+            parts = splitter.split_text(
+                page["content"]
+            )
+
+            for part in parts:
+
+                chunks.append({
+                    "source": filename,
+                    "page": page["page"],
+                    "content": part
+                })
+
+    if not chunks:
+        raise ValueError("No text chunks found.")
+
+    if len(chunks) > MAX_CHUNKS:
+        raise ValueError("Too many document chunks.")
+
+    model, lock = get_embedding_model()
+
+    # Serialise access to the shared model.
+    with lock:
+
+        embeddings = list(
+            model.passage_embed(
+                [chunk["content"] for chunk in chunks],
+                batch_size=8
+            )
+        )
+
+    vectors = normalize(embeddings)
+
+    # Returned data belongs to the current session.
+    # It must never be stored in a global cache.
+    return {
+        "files": files,
+        "chunks": chunks,
+        "vectors": vectors
+    }
+
+def retrieve_context(llm, workspace, history, question):
+
+    if workspace is None:
+        raise ValueError("Process your documents first.")
 
     search_question = question
 
-    # Rewrite follow-up questions for better retrieval.
-
     if history:
 
-        response = llm.invoke([
-            SystemMessage(
-                content=(
-                    "Rewrite the latest question as a standalone "
-                    "search query using the conversation history. "
-                    "Do not answer it. Return only the rewritten query."
-                )
-            ),
-            *build_history(history),
-            HumanMessage(content=question)
-        ])
+        rewritten = invoke_model(
+            llm,
+            [
+                SystemMessage(
+                    content=(
+                        "Rewrite the latest question as a standalone "
+                        "document search query. Do not answer it."
+                    )
+                ),
+                *build_history(history),
+                HumanMessage(content=question)
+            ]
+        )
 
         search_question = (
-            extract_text(response).strip() or question
+            extract_text(rewritten).strip() or question
+        )[:2000]
+
+    model, lock = get_embedding_model()
+
+    with lock:
+
+        query_vectors = list(
+            model.query_embed([search_question])
         )
 
-    db_path = get_workspace(chat).parent / "chroma"
+    query_vector = normalize(query_vectors)[0]
 
-    vector_store = Chroma(
-        persist_directory=str(db_path),
-        embedding_function=get_embeddings(),
-        collection_name="documents"
-    )
+    scores = workspace["vectors"] @ query_vector
 
-    retriever = vector_store.as_retriever(
-        search_type="similarity",
-        search_kwargs={"k": 5}
-    )
+    best_indices = np.argsort(-scores)[:4]
 
-    documents = retriever.invoke(search_question)
-
-    context_parts = []
     sources = []
+    context_parts = []
 
-    for index, doc in enumerate(documents, start=1):
+    for number, index in enumerate(
+        best_indices, start=1
+    ):
 
-        source = doc.metadata.get("source", "Unknown")
-        page = doc.metadata.get("page")
+        chunk = workspace["chunks"][int(index)]
+
+        source = {
+            "id": number,
+            **chunk
+        }
+
+        sources.append(source)
 
         context_parts.append(
-            f"[Source {index}]\n"
-            f"File: {source}\n"
-            f"Page: {page or 'N/A'}\n"
-            f"Content: {doc.page_content}"
+            f"[Source {number}]\n"
+            f"File: {chunk['source']}\n"
+            f"Page: {chunk['page'] or 'N/A'}\n"
+            f"Content: {chunk['content']}"
         )
 
-        sources.append({
-            "id": index,
-            "source": source,
-            "page": page,
-            "content": doc.page_content
-        })
-
-    context = "\n\n".join(context_parts)
-
-    return context, sources
+    return "\n\n".join(context_parts), sources

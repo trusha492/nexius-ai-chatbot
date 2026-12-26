@@ -1,34 +1,32 @@
+import streamlit as st
 
-import os
-from pathlib import Path
-
-from dotenv import load_dotenv
 from langchain_google_genai import ChatGoogleGenerativeAI
+
 from langchain_core.messages import (
     HumanMessage,
     AIMessage,
     SystemMessage
 )
 
-ROOT = Path(__file__).resolve().parents[1]
-
-load_dotenv(ROOT / ".env", override=True)
-
+from src.limits import reserve_model_call
 
 def get_llm():
 
-    api_key = os.getenv("GOOGLE_API_KEY")
+    api_key = st.secrets.get("GOOGLE_API_KEY")
 
     if not api_key:
-        raise ValueError("GOOGLE_API_KEY not found in .env")
+        raise ValueError("Gemini API key is not configured.")
 
     return ChatGoogleGenerativeAI(
-        model=os.getenv("GEMINI_MODEL", "gemini-2.5-flash"),
+        model=st.secrets.get(
+            "GEMINI_MODEL",
+            "gemini-2.5-flash"
+        ),
         google_api_key=api_key,
-        temperature=0.2,
-        max_retries=1
+        max_tokens=1024,
+        timeout=60,
+        max_retries=0
     )
-
 
 def extract_text(message):
 
@@ -38,39 +36,48 @@ def extract_text(message):
         return content
 
     if isinstance(content, list):
+
         return "".join(
-            block if isinstance(block, str)
-            else block.get("text", "")
-            if isinstance(block, dict)
-            and block.get("type") == "text"
-            and not block.get("thought")
+            item if isinstance(item, str)
+            else item.get("text", "")
+            if isinstance(item, dict)
+            and item.get("type") == "text"
+            and not item.get("thought")
             else ""
-            for block in content
+            for item in content
         )
 
     return ""
-
 
 def build_history(history):
 
     messages = []
 
-    for message in history[-12:]:
+    # Use the latest four completed turns.
+    for item in history[-8:]:
 
-        if message["role"] == "user":
+        content = item["content"][:3000]
+
+        if item["role"] == "user":
             messages.append(
-                HumanMessage(content=message["content"])
+                HumanMessage(content=content)
             )
-
         else:
             messages.append(
-                AIMessage(content=message["content"])
+                AIMessage(content=content)
             )
 
     return messages
 
+def invoke_model(model, messages):
+
+    reserve_model_call()
+
+    return model.invoke(messages)
 
 def stream_answer(llm, system_prompt, history, question):
+
+    reserve_model_call()
 
     messages = [
         SystemMessage(content=system_prompt),
